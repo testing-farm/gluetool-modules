@@ -269,6 +269,7 @@ def test_serialize_test_schedule_entry_results(module, module_dist_git, guest, m
     )
     schedule_entry.guest = guest
     schedule_entry.testing_environment = test_env
+    schedule_entry.provisioned_environment = test_env
     schedule_entry.work_dirpath = os.path.join(tmpdir, 'some-workdir')
     os.mkdir(schedule_entry.work_dirpath)
 

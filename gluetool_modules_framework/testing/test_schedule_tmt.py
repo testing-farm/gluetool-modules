@@ -1578,8 +1578,20 @@ class TestScheduleTMT(Module):
         if test_suite.requested_environment is None:
             test_suite.requested_environment = schedule_entry.testing_environment
 
-        if schedule_entry.guest is not None and test_suite.provisioned_environment is None:
-            test_suite.provisioned_environment = schedule_entry.guest.environment
+        if schedule_entry.guest is not None and test_suite.guest_environment is None:
+            test_suite.guest_environment = schedule_entry.guest.environment
+
+        if test_suite.provisioned_environment is None:
+            if schedule_entry.provisioned_environment is not None:
+                test_suite.provisioned_environment = schedule_entry.provisioned_environment
+            elif schedule_entry.guest is not None and schedule_entry.guest.environment is not None:
+                guest_env = schedule_entry.guest.environment
+                test_suite.provisioned_environment = TestingEnvironment(
+                    compose=self.shared('actual_compose', guest_env.compose)
+                    if self.has_shared('actual_compose') else guest_env.compose,
+                    arch=guest_env.arch,
+                    snapshots=guest_env.snapshots
+                )
 
         if not schedule_entry.results:
             return
@@ -1614,11 +1626,21 @@ class TestScheduleTMT(Module):
                 test_case.properties.extend([
                     Property('baseosci.arch', str(schedule_entry.guest.environment.arch)),
                     Property('baseosci.connectable_host', schedule_entry.guest.hostname),
-                    Property('baseosci.distro', str(schedule_entry.guest.environment.compose)),
+                    Property('baseosci.guest-compose', str(schedule_entry.guest.environment.compose)),
                     Property('baseosci.status', schedule_entry.stage.value.capitalize()),
                     Property('baseosci.testcase.source.url', self.shared('dist_git_repository').web_url or ''),
                     Property('baseosci.variant', ''),
                 ])
+
+                if schedule_entry.testing_environment is not None:
+                    test_case.properties.append(
+                        Property('baseosci.requested-compose', str(schedule_entry.testing_environment.compose))
+                    )
+
+                if schedule_entry.provisioned_environment is not None:
+                    test_case.properties.append(
+                        Property('baseosci.provisioned-compose', str(schedule_entry.provisioned_environment.compose))
+                    )
 
                 if schedule_entry.work_dirpath:
                     test_case.properties.append(
@@ -1629,7 +1651,6 @@ class TestScheduleTMT(Module):
                             test_case.guest.name if test_case.guest else None
                         ))
                     )
-                test_case.provisioned_environment = schedule_entry.guest.environment
 
             test_case.properties.append(
                 Property('web-link', task.web_link or '')
@@ -1692,6 +1713,18 @@ class TestScheduleTMT(Module):
 
             assert schedule_entry.testing_environment is not None
             test_case.requested_environment = schedule_entry.testing_environment
+            if schedule_entry.guest is not None:
+                test_case.guest_environment = schedule_entry.guest.environment
+            if schedule_entry.provisioned_environment is not None:
+                test_case.provisioned_environment = schedule_entry.provisioned_environment
+            elif schedule_entry.guest is not None and schedule_entry.guest.environment is not None:
+                guest_env = schedule_entry.guest.environment
+                test_case.provisioned_environment = TestingEnvironment(
+                    compose=self.shared('actual_compose', guest_env.compose)
+                    if self.has_shared('actual_compose') else guest_env.compose,
+                    arch=guest_env.arch,
+                    snapshots=guest_env.snapshots
+                )
 
             if test_case not in test_suite.test_cases:
                 test_suite.test_cases.append(test_case)

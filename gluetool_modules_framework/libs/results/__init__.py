@@ -162,6 +162,7 @@ class TestCase:
     properties: List[Property] = attrs.field(factory=list)
     logs: List[Log] = attrs.field(factory=list)
     requested_environment: Optional[TestingEnvironment] = None
+    guest_environment: Optional[TestingEnvironment] = None
     provisioned_environment: Optional[TestingEnvironment] = None
     # True can be used just to display a blank failure element, string can be specified as a failure message
     failure: Union[bool, str] = False
@@ -213,6 +214,7 @@ class TestSuite:
     properties: List[Property] = attrs.field(factory=list)
     test_cases: List[TestCase] = attrs.field(factory=list)
     requested_environment: Optional[TestingEnvironment] = None
+    guest_environment: Optional[TestingEnvironment] = None
     provisioned_environment: Optional[TestingEnvironment] = None
     guests: List[Guest] = attrs.field(factory=list)
     stage: Optional[str] = None

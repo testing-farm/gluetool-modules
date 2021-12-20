@@ -12,7 +12,9 @@
    <properties>
     <property name="baseosci.arch" value="None"/>
     <property name="baseosci.connectable_host" value="guest0"/>
-    <property name="baseosci.distro" value="guest-compose"/>
+    <property name="baseosci.guest-compose" value="guest-compose"/>
+    <property name="baseosci.provisioned-compose" value="rhel-9"/>
+    <property name="baseosci.requested-compose" value="rhel-9"/>
     <property name="baseosci.status" value="Created"/>
     <property name="baseosci.testcase.source.url" value=""/>
     <property name="baseosci.variant" value=""/>
@@ -31,8 +33,13 @@
     <property name="compose" value="rhel-9"/>
     <property name="snapshots" value="False"/>
    </testing-environment>
-   <testing-environment name="provisioned">
+   <testing-environment name="guest">
     <property name="compose" value="guest-compose"/>
+    <property name="snapshots" value="False"/>
+   </testing-environment>
+   <testing-environment name="provisioned">
+    <property name="arch" value="x86_64"/>
+    <property name="compose" value="rhel-9"/>
     <property name="snapshots" value="False"/>
    </testing-environment>
    <guest name="default-0"/>
@@ -42,7 +49,9 @@
    <properties>
     <property name="baseosci.arch" value="None"/>
     <property name="baseosci.connectable_host" value="guest0"/>
-    <property name="baseosci.distro" value="guest-compose"/>
+    <property name="baseosci.guest-compose" value="guest-compose"/>
+    <property name="baseosci.provisioned-compose" value="rhel-9"/>
+    <property name="baseosci.requested-compose" value="rhel-9"/>
     <property name="baseosci.status" value="Created"/>
     <property name="baseosci.testcase.source.url" value=""/>
     <property name="baseosci.variant" value=""/>
@@ -60,8 +69,13 @@
     <property name="compose" value="rhel-9"/>
     <property name="snapshots" value="False"/>
    </testing-environment>
-   <testing-environment name="provisioned">
+   <testing-environment name="guest">
     <property name="compose" value="guest-compose"/>
+    <property name="snapshots" value="False"/>
+   </testing-environment>
+   <testing-environment name="provisioned">
+    <property name="arch" value="x86_64"/>
+    <property name="compose" value="rhel-9"/>
     <property name="snapshots" value="False"/>
    </testing-environment>
    <guest name="default-0"/>
@@ -71,8 +85,13 @@
    <property name="compose" value="rhel-9"/>
    <property name="snapshots" value="False"/>
   </testing-environment>
-  <testing-environment name="provisioned">
+  <testing-environment name="guest">
    <property name="compose" value="guest-compose"/>
+   <property name="snapshots" value="False"/>
+  </testing-environment>
+  <testing-environment name="provisioned">
+   <property name="arch" value="x86_64"/>
+   <property name="compose" value="rhel-9"/>
    <property name="snapshots" value="False"/>
   </testing-environment>
  </testsuite>

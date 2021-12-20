@@ -1417,6 +1417,24 @@ class TestScheduleTMTMultihost(Module):
             if log_to_add not in test_suite.logs:
                 test_suite.logs.append(log_to_add)
 
+        if test_suite.requested_environment is None:
+            test_suite.requested_environment = schedule_entry.testing_environment
+
+        if schedule_entry.guest is not None and test_suite.guest_environment is None:
+            test_suite.guest_environment = schedule_entry.guest.environment
+
+        if test_suite.provisioned_environment is None:
+            if schedule_entry.provisioned_environment is not None:
+                test_suite.provisioned_environment = schedule_entry.provisioned_environment
+            elif schedule_entry.guest is not None and schedule_entry.guest.environment is not None:
+                guest_env = schedule_entry.guest.environment
+                test_suite.provisioned_environment = TestingEnvironment(
+                    compose=self.shared('actual_compose', guest_env.compose)
+                    if self.has_shared('actual_compose') else guest_env.compose,
+                    arch=guest_env.arch,
+                    snapshots=guest_env.snapshots
+                )
+
         if not schedule_entry.results:
             return
 
@@ -1517,6 +1535,20 @@ class TestScheduleTMTMultihost(Module):
                             test_case.system_out.append(f.read())
 
             assert schedule_entry.work_dirpath is not None
+
+            test_case.requested_environment = schedule_entry.testing_environment
+            if test_case.guest is not None and test_case.guest.environment is not None:
+                test_case.guest_environment = test_case.guest.environment
+                if schedule_entry.provisioned_environment is not None:
+                    test_case.provisioned_environment = schedule_entry.provisioned_environment
+                else:
+                    guest_env = test_case.guest.environment
+                    test_case.provisioned_environment = TestingEnvironment(
+                        compose=self.shared('actual_compose', guest_env.compose)
+                        if self.has_shared('actual_compose') else guest_env.compose,
+                        arch=guest_env.arch,
+                        snapshots=guest_env.snapshots
+                    )
 
             if test_case not in test_suite.test_cases:
                 test_suite.test_cases.append(test_case)

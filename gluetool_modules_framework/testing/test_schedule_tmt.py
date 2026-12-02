@@ -584,7 +584,7 @@ class TestScheduleTMT(Module):
         """
 
         template_filepaths = template_filepaths or self.context_template_files
-        filepath_dir = filepath_dir or os.getcwd()
+        filepath_dir = os.path.abspath(filepath_dir) if filepath_dir else os.getcwd()
 
         filepaths = []
 
@@ -969,7 +969,9 @@ class TestScheduleTMT(Module):
                 }
             )
 
-            context_files = self.render_context_templates(logger, context)
+            # tmt refuses context files which lie outside of its metadata tree root, i.e. the repository clone,
+            # so render them inside `repodir`.
+            context_files = self.render_context_templates(logger, context, filepath_dir=repodir)
 
             plans = self._plans_from_git(repodir, context_files, tec, self.option('plan-filter'))
 

@@ -681,6 +681,11 @@ def test_tmt_output_distgit(module, guest, monkeypatch, additional_options, addi
     with open(os.path.join(tmpdir, schedule_entry.work_dirpath, 'tmt-reproducer.sh')) as f:
         assert re.match(expected_tmt_reproducer_regex, f.read())
 
+    assert len(schedule_entry.context_files) == len(additional_options.get('context-template-file', []))
+    for context_file in schedule_entry.context_files:
+        assert os.path.dirname(os.path.abspath(context_file)) == os.path.abspath(schedule_entry.repodir)
+        assert os.path.isfile(context_file)
+
     shutil.rmtree(os.path.join(tmpdir, schedule_entry.work_dirpath))
 
 

@@ -969,7 +969,18 @@ class TestScheduleTMT(Module):
                 }
             )
 
-            context_files = self.render_context_templates(logger, context)
+            # The files the reproducer points at live in the current directory, because that is what ends up
+            # in the pipeline artifacts. The repository clone is not archived, see TFT-5141.
+            context_files: List[str] = []
+
+            # tmt refuses context files which lie outside of its metadata tree root, i.e. the repository clone,
+            # so it has to consume copies stored there. tmt runs in `repodir`, the file name is enough to find them.
+            for context_filepath in self.render_context_templates(logger, context):
+                context_file = os.path.basename(context_filepath)
+
+                shutil.copy(context_filepath, os.path.join(repodir, context_file))
+
+                context_files.append(context_file)
 
             plans = self._plans_from_git(repodir, context_files, tec, self.option('plan-filter'))
 
@@ -1172,10 +1183,13 @@ class TestScheduleTMT(Module):
                 guest_setup_reproducer.append('{} run --last --since prepare'.format(joined_command))
 
         # add context from options
-        command += [
-            '--context=@{}'.format(filepath)
-            for filepath in schedule_entry.context_files
-        ]
+        for context_file in schedule_entry.context_files:
+            command.append('--context=@{}'.format(context_file))
+
+            # reproducer command to download the context file, rendered in the current directory under the same name
+            schedule_entry.tmt_reproducer.append(
+                'curl -LO {}'.format(artifacts_location(self, context_file, logger=self.logger))
+            )
 
         assert schedule_entry.testing_environment
 

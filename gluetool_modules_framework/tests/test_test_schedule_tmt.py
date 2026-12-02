@@ -624,7 +624,8 @@ dummytmt --root some-tmt-root run --all --verbose provision --how virtual --imag
             r'''\# tmt reproducer
 git clone --depth 1 -b myfix http://example.com/git/myproject testcode
 cd testcode
-dummytmt --root some-tmt-root --context=@[a-zA-Z0-9\/\._-]+ run --all --verbose provision --how virtual --image guest-compose plan --name \^myfix\$'''  # noqa
+curl -LO (?P<context_file>context-[a-zA-Z0-9_]+\.yaml)
+dummytmt --root some-tmt-root --context=@(?P=context_file) run --all --verbose provision --how virtual --image guest-compose plan --name \^myfix\$'''  # noqa
         ),
         (  # Test case no. 3
             {},
@@ -680,6 +681,13 @@ def test_tmt_output_distgit(module, guest, monkeypatch, additional_options, addi
         assert 'dummy test done\n' in f.read()
     with open(os.path.join(tmpdir, schedule_entry.work_dirpath, 'tmt-reproducer.sh')) as f:
         assert re.match(expected_tmt_reproducer_regex, f.read())
+
+    # the archived copy the reproducer points at, plus the copy tmt consumes from the repository clone
+    assert len(schedule_entry.context_files) == len(additional_options.get('context-template-file', []))
+    for context_file in schedule_entry.context_files:
+        assert os.path.basename(context_file) == context_file
+        assert os.path.isfile(os.path.join(tmpdir, context_file))
+        assert os.path.isfile(os.path.join(tmpdir, schedule_entry.repodir, context_file))
 
     shutil.rmtree(os.path.join(tmpdir, schedule_entry.work_dirpath))
 

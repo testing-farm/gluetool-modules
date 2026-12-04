@@ -19,7 +19,7 @@ from gluetool_modules_framework.libs.file_stat import FileStat, settled_file_sta
 from gluetool_modules_framework.libs.threading import RepeatTimer
 from gluetool_modules_framework.libs.pipeline_stages import PIPELINE_ARCHIVING_STARTED, PIPELINE_ARCHIVING_FINISHED
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 DEFAULT_RETRY_TIMEOUT = 30
 DEFAULT_RETRY_TICK = 10
@@ -101,14 +101,23 @@ class Archive(gluetool.Module):
     Regular files are copied, redacted and compressed before uploading, without modifying the originals.
     The uploaded filename gets a ``.gz`` suffix, including when ``destination`` renames it. Explicit directory
     destinations should end with ``/``.
-    Directories and symlinks are uploaded without compression, with a debug message. Already compressed files are
-    not detected: selecting ``file.gz`` produces ``file.gz.gz``. Compression failures warn, report to Sentry
-    when configured, and upload the redacted, uncompressed copy instead. Redaction failures still prevent upload.
+    With only per-entry compression, directories and symlinks are uploaded without compression, with a debug message.
+    Already compressed files are not detected: selecting ``file.gz`` produces ``file.gz.gz``. Compression failures
+    warn, report to Sentry when configured, and upload the redacted, uncompressed copy instead.
+    Redaction failures still prevent upload. An existing ``.gz`` sibling prevents compression, with a warning.
 
-    Compression applies per entry: another entry, including a recursive directory upload, can still upload
-    the original representation. Previous remote files are not deleted. Report links and machine consumers
-    are not updated automatically; select files whose consumers support the changed filename and format.
-    The ``SOURCE_DESTINATION_MAP`` environment variable format does not support compression.
+    The ``compress-files-with-suffixes`` option selects regular files by case-sensitive suffix, including
+    files nested inside archived directories, in all stages. Specify leading dots, for example
+    ``.txt, .xml, .json, .yaml, .log``. A filename equal to the suffix (such as ``.log``) is not matched.
+    Symlinks are never compressed or traversed. Per-entry ``compression: false`` opts out, including for a
+    directory's contents; ``compression: true`` forces single-file compression regardless of suffix.
+    Omitted or empty per-entry values fall back to suffix matching.
+
+    Compression applies per entry: another entry can still upload the original representation by disabling
+    compression. Previous remote files are not deleted. Report links and machine consumers are not updated
+    automatically; select files whose consumers support the changed filename and format.
+    The ``SOURCE_DESTINATION_MAP`` environment variable follows ``compress-files-with-suffixes`` but has no
+    per-entry compression flag.
     Rsync filters still match the original filename, and compressed rsync transfers use checksums to detect
     changed contents even when their size and timestamp match an earlier upload.
 
@@ -120,7 +129,8 @@ class Archive(gluetool.Module):
 
     Files are batched only when nothing about them needs a whole invocation rsync option or a per file
     step of its own, see :py:meth:`is_batchable`. Anything else, and the whole ``destroy`` stage, keeps
-    using the per file code path, which is also the fallback when a batched transfer fails.
+    using the per file code path, which is also the fallback when a batched transfer fails. Compressed
+    files always use this per file path.
 
     Filter rules passed via ``rsync-options``, like ``--exclude``, keep their per file behaviour. A per
     file transfer of a copy based stage shows rsync only the file name, while a batched one shows the
@@ -276,6 +286,13 @@ class Archive(gluetool.Module):
             'action': 'append',
             'default': []
         },
+        'compress-files-with-suffixes': {
+            'help': 'Case-sensitive file suffixes (including the leading dot, e.g. .txt, .log) to compress with '
+                    'gzip before archiving. Can be specified multiple times or as a comma-separated list. '
+                    '(default: none)',
+            'action': 'append',
+            'default': [],
+        },
     }
 
     required_options = ('source-destination-map', 'artifacts-root', 'archive-mode',)
@@ -292,6 +309,60 @@ class Archive(gluetool.Module):
     @property
     def archive_modes(self) -> List[str]:
         return list(dict.fromkeys(gluetool.utils.normalize_multistring_option(self.option('archive-mode'))))
+
+    @property
+    def compress_file_suffixes(self) -> List[str]:
+        return list(dict.fromkeys(
+            gluetool.utils.normalize_multistring_option(self.option('compress-files-with-suffixes'))
+        ))
+
+    def entry_compression(self, entry: Dict[str, Any]) -> Optional[bool]:
+        """Parse per-entry ``compression`` as tri-state: ``True``, ``False``, or ``None``."""
+        value = entry.get('compression')
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+
+        return bool(normalize_bool_option(value))
+
+    def has_compressible_suffix(self, path: str) -> bool:
+        """Return whether the basename of ``path`` case-sensitively matches ``compress-files-with-suffixes``."""
+        name = os.path.basename(path)
+        return any(
+            bool(suffix) and name.endswith(suffix) and len(name) > len(suffix)
+            for suffix in self.compress_file_suffixes
+        )
+
+    def should_compress_file(self, entry: Dict[str, Any], source: str) -> bool:
+        """Return whether a single file entry should be compressed."""
+        explicit = self.entry_compression(entry)
+        if explicit is not None:
+            return explicit
+
+        return self.has_compressible_suffix(source)
+
+    def should_compress_directory(self, entry: Dict[str, Any], source: str) -> bool:
+        """Return whether a directory entry should compress matching regular files inside it."""
+        return (
+            bool(self.compress_file_suffixes)
+            and self.entry_compression(entry) is not False
+            and not os.path.islink(source.rstrip('/') or source)
+            and os.path.isdir(source)
+        )
+
+    def _directory_has_compressible_files(self, source: str) -> bool:
+        for dirpath, _, filenames in os.walk(source, followlinks=False):
+            for filename in filenames:
+                if not self.has_compressible_suffix(filename):
+                    continue
+
+                filepath = os.path.join(dirpath, filename)
+                try:
+                    if stat.S_ISREG(os.lstat(filepath).st_mode):
+                        return True
+                except OSError:
+                    continue
+
+        return False
 
     def publish_before_final_report(self) -> None:
         """Finish progress syncing, then publish logs before final analysis.
@@ -531,6 +602,19 @@ class Archive(gluetool.Module):
 
         return self._rsync_option_groups[1]
 
+    @property
+    def rsync_file_list_options(self) -> List[str]:
+        """Keep a configured file list and its delimiter when selecting directory entries."""
+        file_list_options: List[str] = []
+        options = iter(self.rsync_options)
+        for option in options:
+            if option == '--files-from':
+                file_list_options += [option, next(options, '')]
+            elif option.startswith('--files-from=') or option in ('--from0', '-0'):
+                file_list_options.append(option)
+
+        return file_list_options if any(option.startswith('--files-from') for option in file_list_options) else []
+
     @gluetool.utils.cached_property
     def aws_options(self) -> List[str]:
 
@@ -718,22 +802,27 @@ class Archive(gluetool.Module):
 
         # Preserve the original path for destination selection. A trailing slash on a directory
         # tells rsync to copy its contents, so carry it onto the staged source as well.
-        source = os.path.join(tempfile.mkdtemp(), os.path.basename(original_source.rstrip('/')))
-        if os.path.isdir(original_source):
-            shutil.copytree(
-                original_source, source,
-                # preserve symlinks
-                symlinks=True,
-                # ignore dangling symlinks, if they would exist
-                ignore_dangling_symlinks=True,
-                # this should not be needed, but rather setting it to mitigate certain corner cases
-                dirs_exist_ok=True,
-                copy_function=_copy_file
-            )
-            if original_source.endswith('/'):
-                source += '/'
-        else:
-            _copy_file(original_source, source, follow_symlinks=False)
+        temp_dir = tempfile.mkdtemp()
+        try:
+            source = os.path.join(temp_dir, os.path.basename(original_source.rstrip('/')))
+            if os.path.isdir(original_source):
+                shutil.copytree(
+                    original_source, source,
+                    # preserve symlinks
+                    symlinks=True,
+                    # ignore dangling symlinks, if they would exist
+                    ignore_dangling_symlinks=True,
+                    # this should not be needed, but rather setting it to mitigate certain corner cases
+                    dirs_exist_ok=True,
+                    copy_function=_copy_file
+                )
+                if original_source.endswith('/'):
+                    source += '/'
+            else:
+                _copy_file(original_source, source, follow_symlinks=False)
+        except BaseException:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
 
         return source, original_source, source_stats
 
@@ -753,6 +842,75 @@ class Archive(gluetool.Module):
 
         shutil.copystat(source, compressed_source)
         return compressed_source
+
+    def compress_directory(
+        self,
+        staged_dir: str,
+        original_dir: str,
+        included_relpaths: Optional[Set[str]] = None
+    ) -> Set[str]:
+        """
+        Gzip matching regular non-symlink files inside a redacted temporary directory tree.
+
+        :returns: compressed file paths relative to ``staged_dir.rstrip('/')``.
+        """
+        root = staged_dir.rstrip('/')
+        orig_root = original_dir.rstrip('/')
+        compressed_relpaths: Set[str] = set()
+
+        for dirpath, _, filenames in os.walk(root, followlinks=False):
+            for name in sorted(filenames):
+                if not self.has_compressible_suffix(name):
+                    continue
+
+                file_path = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(file_path)
+                except OSError:
+                    continue
+
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+
+                relpath = os.path.relpath(file_path, root)
+                if included_relpaths is not None and relpath not in included_relpaths:
+                    continue
+
+                orig_file = os.path.join(orig_root, relpath)
+                gz_path = file_path + '.gz'
+                if os.path.lexists(gz_path) or os.path.lexists(orig_file + '.gz'):
+                    self.warn(f'Cannot compress {orig_file}: {orig_file}.gz already exists, uploading uncompressed')
+                    continue
+
+                try:
+                    self.compress_source(file_path)
+                    os.unlink(file_path)
+                except Exception as error:
+                    try:
+                        if os.path.lexists(gz_path):
+                            os.unlink(gz_path)
+                    except OSError:
+                        pass
+                    self.warn(f'Failed to compress {orig_file}, uploading uncompressed: {error}', sentry=True)
+                else:
+                    compressed_relpaths.add(relpath)
+
+        return compressed_relpaths
+
+    def rsync_filter_directory(self, source: str) -> List[str]:
+        """Select directory entries using their original names, before compression renames them."""
+        selection_options = self.rsync_filter_options + self.rsync_file_list_options
+        with tempfile.TemporaryDirectory() as filter_root:
+            output = Command(['rsync', '--recursive', '--links'] + selection_options + [
+                '--dry-run', '--out-format=RSYNC_ENTRY:%n', '--8-bit-output',
+                source, os.path.join(filter_root, 'destination'),
+            ], logger=self.logger).run()
+
+        prefix = 'RSYNC_ENTRY:'
+        return [
+            line[len(prefix):] for line in (output.stdout or '').splitlines()
+            if line.startswith(prefix) and line[len(prefix):] != './'
+        ]
 
     def _archiving_cancelled(self, stage: str) -> bool:
         """
@@ -799,7 +957,7 @@ class Archive(gluetool.Module):
             return False
 
         # Compression needs a redacted per-file snapshot and its own upload filename.
-        if normalize_bool_option(entry.get('compression') or False):
+        if self.should_compress_file(entry, source):
             return False
 
         # `--chmod` applies to the whole invocation, including the directories implied by
@@ -1471,7 +1629,12 @@ class Archive(gluetool.Module):
         destination = entry.get('destination', '')
         permissions = entry.get('permissions')
         verify = normalize_bool_option(entry.get('verify') or False)
-        compression = normalize_bool_option(entry.get('compression') or False)
+        compress_dir = False
+        if self.should_compress_directory(entry, source):
+            compress_dir = self._directory_has_compressible_files(source)
+            compression = False
+        else:
+            compression = self.should_compress_file(entry, source)
         verify_source = source
         archive_modes = self.archive_modes
         verify_archive = any(mode != 'local' for mode in archive_modes)
@@ -1479,6 +1642,8 @@ class Archive(gluetool.Module):
         compressed = False
 
         source_copy_path: Optional[str] = None
+        dir_list_root: Optional[str] = None
+        dir_list_file: Optional[str] = None
         try:
             if compression and (os.path.islink(source) or not os.path.isfile(source)):
                 self.debug(f'Cannot compress {source}: only regular files are supported, uploading unchanged')
@@ -1488,9 +1653,8 @@ class Archive(gluetool.Module):
             original_source: Optional[str] = None
             source_stats: Dict[str, FileStat] = {}
             # hide-secrets uses 'sed -i', which changes the inode and breaks writing to live logs.
-            # Prepare one redacted snapshot for all modes in the 'progress' and 'execute' stages,
-            # and for pre-report publication. Compression always needs a copy, including at destroy.
-            if source_copy or stage in ARCHIVE_STAGES_USING_COPY or compression:
+            # Compression always needs a snapshot, including directory contents at destroy.
+            if source_copy or stage in ARCHIVE_STAGES_USING_COPY or compression or compress_dir:
                 source_copy_path, original_source, source_stats = self.prepare_source_copy(source)
                 archive_source = source_copy_path
 
@@ -1507,15 +1671,70 @@ class Archive(gluetool.Module):
             else:
                 self.shared('hide_secrets', search_path=archive_source)
 
-            if compression:
-                # A source may have become a symlink while snapshotting. Redaction skips symlinks,
-                # so never follow a copied link to compress a potentially unredacted target.
+            contents_copy = False
+            if compress_dir:
+                # --files-from paths are relative to the source directory, even without a trailing slash.
+                file_list_options = self.rsync_file_list_options
+                contents_copy = (
+                    archive_source.endswith('/') or os.path.basename(archive_source) == '.' or bool(file_list_options)
+                )
+                base_prefix = '' if contents_copy else os.path.basename(archive_source) + '/'
+                rsync_selected_entries: Optional[List[str]] = None
+                if self.rsync_archive_modes and (self.rsync_filter_options or file_list_options):
+                    try:
+                        rsync_selected_entries = self.rsync_filter_directory(archive_source)
+                    except Exception as error:
+                        self.error(f'Failed to filter {source} for rsync: {error}', sentry=True)
+                        archive_modes = [mode for mode in archive_modes if mode == 's3']
+                        verify_archive = False
+                    else:
+                        if not rsync_selected_entries:
+                            self.debug('skipping {} because rsync-options filter rules exclude it'.format(source))
+                            archive_modes = [mode for mode in archive_modes if mode == 's3']
+                            verify_archive = False
+
+                if not archive_modes:
+                    return
+
+                dir_included_relpaths: Optional[Set[str]] = None
+                if rsync_selected_entries is not None and 's3' not in archive_modes:
+                    dir_included_relpaths = {
+                        item[len(base_prefix):] for item in rsync_selected_entries if not item.endswith('/')
+                    }
+
+                dir_compressed_relpaths = self.compress_directory(
+                    archive_source,
+                    source,
+                    included_relpaths=dir_included_relpaths
+                )
+                compressed = bool(dir_compressed_relpaths)
+
+                if rsync_selected_entries is not None and any(mode != 's3' for mode in archive_modes):
+                    mapped_entries = [
+                        item.rstrip('/') + ('.gz' if item[len(base_prefix):] in dir_compressed_relpaths else '')
+                        for item in rsync_selected_entries if item.rstrip('/')
+                    ]
+                    dir_list_root = tempfile.mkdtemp()
+                    dir_list_file = self.write_batch_list(dir_list_root, mapped_entries)
+            elif compression:
+                destination_is_directory = bool(destination) and (
+                    destination.endswith('/') or os.path.isdir(destination)
+                )
+                if destination_is_directory:
+                    # AWS also needs the slash to distinguish a directory prefix from a filename.
+                    destination = os.path.join(destination, '')
+                    verify_source = os.path.join(destination, os.path.basename(source))
+                else:
+                    verify_source = destination or source
+
+                # Never follow a link substituted while snapshotting: its target may not be redacted.
                 if os.path.islink(archive_source) or not os.path.isfile(archive_source):
                     self.debug(f'Cannot compress {source}: only regular files are supported, uploading unchanged')
+                elif os.path.lexists(source + '.gz'):
+                    self.warn(f'Cannot compress {source}: {source}.gz already exists, uploading uncompressed')
                 else:
                     if self.rsync_archive_modes and self.rsync_filter_options:
-                        # Evaluate once across all rsync modes, before spending time compressing an
-                        # excluded file. S3 does not use these rules and still needs its own upload.
+                        # S3 does not use rsync filters and still needs its own upload.
                         try:
                             with tempfile.TemporaryDirectory() as filter_root:
                                 output = Command(['rsync'] + self.rsync_filter_options + [
@@ -1538,16 +1757,6 @@ class Archive(gluetool.Module):
                     if not archive_modes:
                         return
 
-                    destination_is_directory = bool(destination) and (
-                        destination.endswith('/') or os.path.isdir(destination)
-                    )
-                    if destination_is_directory:
-                        # AWS also needs the slash to distinguish a directory prefix from a filename.
-                        destination = os.path.join(destination, '')
-                        verify_source = os.path.join(destination, os.path.basename(source))
-                    else:
-                        verify_source = destination or source
-
                     try:
                         compressed_source = self.compress_source(archive_source)
                     except Exception as error:
@@ -1561,20 +1770,31 @@ class Archive(gluetool.Module):
                             destination += '.gz'
                         verify_source += '.gz'
 
+            rsync_source = archive_source
+            if dir_list_file is not None:
+                rsync_source = archive_source if contents_copy else os.path.dirname(archive_source) + os.sep
+                filters_applied = True
+
             for archive_mode in archive_modes:
                 try:
-                    options = []
+                    options: List[str] = []
 
                     if archive_mode != 's3':
                         # An append can leave gzip size and integer-second mtime unchanged.
                         if compressed:
                             options.append('--checksum')
 
-                        # Not needed for S3
-                        if os.path.isdir(source):
+                        if dir_list_file is not None:
+                            options += [
+                                '--files-from={}'.format(dir_list_file),
+                                '--from0',
+                                '--relative',
+                                '--no-recursive',
+                                '--dirs',
+                            ]
+                        elif os.path.isdir(source):
                             options.append('--recursive')
 
-                        # S3 does not support permissions
                         if permissions:
                             options.append('--chmod={}'.format(permissions))
 
@@ -1586,7 +1806,7 @@ class Archive(gluetool.Module):
                         )
                     else:
                         self.run_rsync(
-                            archive_source, destination, archive_mode,
+                            rsync_source, destination, archive_mode,
                             options=options or None,
                             original_source=original_source,
                             filters_applied=filters_applied
@@ -1633,6 +1853,8 @@ class Archive(gluetool.Module):
             # Log error and continue with another item
             self.error(f'Failed to sync {entry["source"]}: {error}', sentry=True)
         finally:
+            if dir_list_root is not None:
+                shutil.rmtree(dir_list_root, ignore_errors=True)
             if source_copy_path is not None:
                 # A failed cleanup must not stop archiving of the remaining sources.
                 try:

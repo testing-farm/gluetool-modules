@@ -224,6 +224,7 @@ def test_source_destination_map_booleans(module, monkeypatch, tmp_path, key, val
     ('execute', False), ('progress', False), ('destroy', False), ('destroy', True)
 ])
 @pytest.mark.parametrize('archive_mode', ['ssh', 'daemon', 'local', 's3'])
+@pytest.mark.parametrize('compression_entry, suffixes', [({'compression': True}, []), ({}, '.log')])
 @pytest.mark.parametrize('destination, expected', [
     ('', 'work/input.log.gz'),
     ('renamed.log', 'renamed.log.gz'),
@@ -231,7 +232,8 @@ def test_source_destination_map_booleans(module, monkeypatch, tmp_path, key, val
     ('existing', 'existing/'),
 ])
 def test_archive_compression(
-        module, monkeypatch, tmp_path, stage, source_copy, archive_mode, destination, expected):
+        module, monkeypatch, tmp_path, stage, source_copy, archive_mode, destination, expected,
+        compression_entry, suffixes):
     monkeypatch.chdir(tmp_path)
     source = Path('work/input.log')
     source.parent.mkdir()
@@ -241,6 +243,7 @@ def test_archive_compression(
     Path('existing').mkdir()
     module._request_id = 'request-id'
     module._config['archive-mode'] = archive_mode
+    module._config['compress-files-with-suffixes'] = suffixes
     uploads = []
 
     def hide_secrets(search_path, cache_path=None, source_stats=None):
@@ -263,7 +266,7 @@ def test_archive_compression(
     monkeypatch.setattr(gluetool.utils.Command, '__init__', MagicMock(side_effect=upload))
     monkeypatch.setattr(gluetool.utils.Command, 'run', MagicMock())
     monkeypatch.setattr(module, 'source_destination_map', lambda: {
-        stage: [{'source': str(source), 'destination': destination, 'compression': True}]
+        stage: [{'source': str(source), 'destination': destination, **compression_entry}]
     })
 
     module.archive_stage(stage, source_copy=source_copy)
@@ -318,10 +321,14 @@ def test_archive_compression_reuses_snapshot(module, monkeypatch, tmp_path, stag
 
 @pytest.mark.parametrize('failure', ['open', 'write', 'close'])
 @pytest.mark.parametrize('stage', ['execute', 'progress', 'destroy'])
-def test_archive_compression_failure_uploads_redacted_copy(module, monkeypatch, tmp_path, stage, failure):
+@pytest.mark.parametrize('compression_entry, suffixes', [({'compression': True}, []), ({}, '.log')])
+def test_archive_compression_failure_uploads_redacted_copy(
+    module, monkeypatch, tmp_path, stage, failure, compression_entry, suffixes
+):
     source = tmp_path / 'input.log'
     source.write_text('TOKEN')
     module._config['archive-mode'] = ['ssh', 's3']
+    module._config['compress-files-with-suffixes'] = suffixes
     mock_gzip = MagicMock()
     error = OSError('gzip failed')
     if failure == 'open':
@@ -347,7 +354,7 @@ def test_archive_compression_failure_uploads_redacted_copy(module, monkeypatch, 
     monkeypatch.setattr(module, 'run_aws', upload)
 
     module.archive_source(stage, {
-        'source': str(source), 'destination': 'renamed.log', 'compression': True,
+        'source': str(source), 'destination': 'renamed.log', **compression_entry,
     }, str(source))
 
     assert len(uploads) == 2
@@ -362,9 +369,13 @@ def test_archive_compression_failure_uploads_redacted_copy(module, monkeypatch, 
 
 
 @pytest.mark.parametrize('stage', ['execute', 'progress', 'destroy'])
-def test_archive_compression_redaction_failure_skips_upload(module, monkeypatch, tmp_path, stage):
+@pytest.mark.parametrize('compression_entry, suffixes', [({'compression': True}, []), ({}, '.log')])
+def test_archive_compression_redaction_failure_skips_upload(
+    module, monkeypatch, tmp_path, stage, compression_entry, suffixes
+):
     source = tmp_path / 'input.log'
     source.write_text('TOKEN')
+    module._config['compress-files-with-suffixes'] = suffixes
     snapshot = MagicMock(wraps=module.prepare_source_copy)
     cleanup = MagicMock(wraps=module.delete_source_copy)
     compress = MagicMock()
@@ -378,7 +389,7 @@ def test_archive_compression_redaction_failure_skips_upload(module, monkeypatch,
     monkeypatch.setattr(module, 'run_rsync', uploads)
     monkeypatch.setattr(module, 'run_aws', uploads)
 
-    module.archive_source(stage, {'source': str(source), 'compression': True}, str(source))
+    module.archive_source(stage, {'source': str(source), **compression_entry}, str(source))
 
     snapshot.assert_called_once_with(str(source))
     cleanup.assert_called_once()
@@ -460,10 +471,13 @@ def test_archive_compression_does_not_follow_snapshot_symlink(module, monkeypatc
     warn.assert_not_called()
 
 
-@pytest.mark.parametrize('compression', [None, False, 'false'])
-def test_archive_compression_disabled(module, monkeypatch, tmp_path, compression):
+@pytest.mark.parametrize('compression, suffixes', [
+    (None, []), (False, []), ('false', []), (False, '.log'), ('false', '.log'),
+])
+def test_archive_compression_disabled(module, monkeypatch, tmp_path, compression, suffixes):
     source = tmp_path / 'input.log'
     source.write_text('contents')
+    module._config['compress-files-with-suffixes'] = suffixes
     compress = MagicMock()
     snapshot = MagicMock()
     upload = MagicMock()
@@ -482,12 +496,16 @@ def test_archive_compression_disabled(module, monkeypatch, tmp_path, compression
 @pytest.mark.parametrize('destination, expected', [
     ('', 'input.log'), ('renamed.log', 'renamed.log'), ('remote/', 'remote/input.log')
 ])
-@pytest.mark.parametrize('failure', [False, True])
-def test_archive_compression_verifies_selected_path(module, monkeypatch, tmp_path, destination, expected, failure):
+@pytest.mark.parametrize('failure', [False, True, 'sibling'])
+@pytest.mark.parametrize('compression_entry, suffixes', [({'compression': True}, []), ({}, '.log')])
+def test_archive_compression_verifies_selected_path(
+    module, monkeypatch, tmp_path, destination, expected, failure, compression_entry, suffixes
+):
     monkeypatch.chdir(tmp_path)
     source = Path('input.log')
     source.write_text('contents')
     module._config['archive-mode'] = ['ssh', 's3']
+    module._config['compress-files-with-suffixes'] = suffixes
     requests = MagicMock()
     head = requests.return_value.__enter__.return_value.request
     head.return_value.status_code = 200
@@ -495,11 +513,13 @@ def test_archive_compression_verifies_selected_path(module, monkeypatch, tmp_pat
     monkeypatch.setattr(gluetool.utils, 'requests', requests)
     monkeypatch.setattr(module, 'run_rsync', MagicMock())
     monkeypatch.setattr(module, 'run_aws', MagicMock())
-    if failure:
+    if failure == 'sibling':
+        Path(str(source) + '.gz').touch()
+    elif failure:
         monkeypatch.setattr(module, 'compress_source', MagicMock(side_effect=OSError('gzip failed')))
 
     module.archive_source('destroy', {
-        'source': str(source), 'compression': True, 'verify': 'true', 'destination': destination,
+        'source': str(source), 'verify': 'true', 'destination': destination, **compression_entry,
     }, str(source))
 
     suffix = '' if failure else '.gz'
@@ -2434,3 +2454,167 @@ def test_directory_swap_while_copied_is_redacted_next_tick(monkeypatch, module, 
         module.archive_stage('progress')
 
     assert uploads == ['CLEAN!', 'hidden']
+
+
+def _read_tree_bytes(root):
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in Path(root).rglob('*') if path.is_file() and not path.is_symlink()
+    }
+
+
+@pytest.fixture(name='compression_workspace')
+def fixture_compression_workspace(module, monkeypatch, tmp_path):
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    source = Path('work-1')
+    source.mkdir()
+    published = tmp_path / 'published' / 'request-id'
+    published.mkdir(parents=True)
+    module._request_id = 'request-id'
+    module._config['archive-mode'] = 'local'
+    module._config['artifacts-local-root'] = str(published.parent)
+    module._config['rsync-options'] = '--archive'
+    module._config['compress-files-with-suffixes'] = '.log'
+    _, hide_secrets = create_module(HideSecrets)
+    hide_secrets._config['implementation'] = 'stream'
+    hide_secrets._config['retry-tick'] = 1
+    hide_secrets._config['retry-timeout'] = 5
+    hide_secrets.add_secrets('TOKEN')
+    patch_shared(monkeypatch, module, {'test_schedule': None, 'generate_results': None}, callables={
+        'hide_secrets': hide_secrets.hide_secrets,
+    })
+    return source, published, hide_secrets
+
+
+@pytest.mark.parametrize('args, expected', [
+    ([], []),
+    (['--compress-files-with-suffixes', '.log, .txt'], ['.log', '.txt']),
+    (['--compress-files-with-suffixes', '.log,.txt', '--compress-files-with-suffixes', '.txt'], ['.log', '.txt']),
+])
+def test_compress_file_suffixes_cli(module, args, expected):
+    module.parse_args(args)
+
+    assert module.compress_file_suffixes == expected
+
+
+@pytest.mark.parametrize('entry, source, expected', [
+    ({'compression': False}, 'app.log', False),
+    ({'compression': 'false'}, 'app.log', False),
+    ({'compression': True}, 'data.bin', True),
+    ({'compression': 'true'}, 'data.bin', True),
+    ({'compression': None}, 'app.log', True),
+    ({}, 'app.log', True),
+    ({'compression': ''}, 'app.log', True),
+    ({}, 'app.log.gz', False),
+    ({}, 'app.LOG', False),
+    ({}, '.log', False),
+])
+def test_should_compress_file_precedence(module, entry, source, expected):
+    module._config['compress-files-with-suffixes'] = '.log,.yaml'
+
+    assert module.should_compress_file(entry, source) is expected
+
+
+@pytest.mark.parametrize('suffix', ['', '/', '///'])
+def test_directory_compression_skips_symlink_roots(module, tmp_path, suffix):
+    target = tmp_path / 'target'
+    target.mkdir()
+    link = tmp_path / 'link'
+    link.symlink_to(target, target_is_directory=True)
+    module._config['compress-files-with-suffixes'] = '.log'
+    assert not module.should_compress_directory({}, str(link) + suffix)
+
+
+@pytest.mark.skipif(shutil.which('rsync') is None, reason='requires rsync')
+@pytest.mark.parametrize('stage', ['progress', 'destroy'])
+@pytest.mark.parametrize('source_arg', ['work-1', 'work-1/'])
+@pytest.mark.parametrize('compression', [None, False])
+@pytest.mark.parametrize('filters', [[], ['--exclude=*.tmp', '--exclude=*.gz']])
+def test_suffix_directory_compression(
+    module, compression_workspace, stage, source_arg, compression, filters
+):
+    source, published, _ = compression_workspace
+    (source / 'nested').mkdir()
+    names = ['nested/app.log', 'data.bin', '.log', 'UPPER.LOG', 'skip.tmp']
+    for name in names:
+        (source / name).write_text('TOKEN')
+    (source / 'link.log').symlink_to('nested/app.log')
+    module._config['rsync-options'] = ['--archive'] + filters
+
+    module.archive_source(stage, {'source': source_arg, 'compression': compression}, source_arg)
+
+    archived = _read_tree_bytes(published / source)
+    log_name = 'nested/app.log.gz' if compression is None else 'nested/app.log'
+    expected = {log_name, 'data.bin', '.log', 'UPPER.LOG'} | (set() if filters else {'skip.tmp'})
+    assert set(archived) == expected
+    if compression is None:
+        assert gzip.decompress(archived.pop(log_name)) == b'hidden'
+    assert all(contents == b'hidden' for contents in archived.values())
+    assert (published / source / 'link.log').is_symlink()
+    original = b'TOKEN' if compression is None or stage == 'progress' else b'hidden'
+    assert _read_tree_bytes(source) == dict.fromkeys(names, original)
+
+
+@pytest.mark.skipif(shutil.which('rsync') is None, reason='requires rsync')
+def test_directory_compression_single_file_failure(module, monkeypatch, compression_workspace):
+    source, published, _ = compression_workspace
+    (source / 'fail.log').write_text('TOKEN fail')
+
+    def flaky_compress(path):
+        Path(path + '.gz').write_bytes(b'partial-corrupt-gzip')
+        raise OSError('disk full')
+
+    monkeypatch.setattr(module, 'compress_source', flaky_compress)
+    module.archive_source('destroy', {'source': str(source)}, str(source))
+
+    assert _read_tree_bytes(published / source) == {'fail.log': b'hidden fail'}
+    assert (source / 'fail.log').read_text() == 'TOKEN fail'
+
+
+@pytest.mark.skipif(shutil.which('rsync') is None, reason='requires rsync')
+def test_compressed_files_bypass_batching_and_reprocess_progress(module, monkeypatch, compression_workspace):
+    source, published, hide_secrets = compression_workspace
+    for name in ['a.log', 'b.bin', 'c.bin']:
+        (source / name).write_text('public LATER')
+    module._config['enable-batched-archiving'] = True
+    monkeypatch.setattr(module, 'source_destination_map', lambda: {'progress': [{'source': str(source / '*')}]})
+    batch = MagicMock(wraps=module.run_rsync_batch)
+    compress = MagicMock(wraps=module.compress_source)
+    monkeypatch.setattr(module, 'run_rsync_batch', batch)
+    monkeypatch.setattr(module, 'compress_source', compress)
+    for tick, expected in enumerate([b'public LATER', b'public LATER', b'public hidden'], start=1):
+        if tick == 3:
+            hide_secrets.add_secrets('LATER')
+        module.archive_stage('progress')
+        assert gzip.decompress((published / source / 'a.log.gz').read_bytes()) == expected
+        assert compress.call_count == tick
+        assert batch.call_args.args[3] == ['work-1/b.bin', 'work-1/c.bin']
+    assert (source / 'a.log').read_text() == 'public LATER'
+
+
+@pytest.mark.skipif(shutil.which('rsync') is None, reason='requires rsync')
+@pytest.mark.parametrize('list_format', ['equals', 'separate', 'null'])
+@pytest.mark.parametrize('filters', [[], ['--exclude=*.tmp']])
+@pytest.mark.parametrize('source_arg', ['work-1', 'work-1/'])
+def test_directory_compression_respects_files_from(
+    module, tmp_path, compression_workspace, list_format, filters, source_arg
+):
+    source, published, _ = compression_workspace
+    (source / 'nested').mkdir()
+    (source / 'nested/allowed.log').write_text('TOKEN allowed')
+    (source / 'private.log').write_text('private')
+    allowlist = tmp_path / 'allowlist'
+    allowlist.write_bytes(b'nested/allowed.log' + (b'\0' if list_format == 'null' else b'\n'))
+    options = ['--files-from', str(allowlist)] if list_format == 'separate' else [f'--files-from={allowlist}']
+    if list_format == 'null':
+        options.append('--from0')
+    module._config['rsync-options'] = ['--archive'] + options + filters
+
+    module.archive_source('destroy', {'source': source_arg, 'destination': 'selected/'}, source_arg)
+
+    archived = _read_tree_bytes(published / 'selected')
+    assert set(archived) == {'nested/allowed.log.gz'}
+    assert gzip.decompress(archived['nested/allowed.log.gz']) == b'hidden allowed'
+    assert (source / 'nested/allowed.log').read_text() == 'TOKEN allowed'

@@ -23,7 +23,6 @@ image: "quay.io/testing-farm/python-ci-image:latest"
 #
 variables:
   BUILDAH_TAG: latest
-  STAGING_CI_SUFFIX: $CI_MERGE_REQUEST_ID-$CI_JOB_ID
 
 #
 # Mark tests to run for merge requests
@@ -142,9 +141,7 @@ testing-farm:
   script:
     - testing-farm request --git-ref $CI_MERGE_REQUEST_REF_PATH --git-url $CI_MERGE_REQUEST_PROJECT_URL
 
-# Run gluetool-modules integration tests against staging environment and Artemis CI instance
-# Note that we spin a new Artemis instance so the localhost get's access to Artemis API and guests
-.integration:
+integration:
   extends: .merge-request
   stage: test
   needs:
@@ -153,29 +150,12 @@ testing-farm:
     - py312-static
     - py312-unit
     - type-check
+  image: quay.io/testing-farm/cli:latest
   variables:
     INFRA_REPO: https://gitlab.com/testing-farm/infrastructure
-    INFRA_PATH: infrastructure
     INFRA_BRANCH: main
-    # Use the worker image build in the "container" step
-    WORKER_IMAGE: quay.io/testing-farm/worker-public:$CI_PIPELINE_ID
-    CI_ARTIFACT_URL_PREFIX_FILE:
-      "https://testing-farm.gitlab.io/-/gluetool-modules/-/jobs/$CI_JOB_ID/artifacts/infrastructure"
-    CI_ARTIFACT_URL_PREFIX_DIR:
-      "https://gitlab.com/testing-farm/gluetool-modules/-/jobs/$CI_JOB_ID/artifacts/browse/infrastructure"
-    STAGING_CI_API_TAG: latest
-  rules:
-    - if: $CI_MERGE_REQUEST_TARGET_BRANCH_NAME =~ /^release\/.*/
-      variables:
-        INFRA_BRANCH: $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
-        STAGING_CI_API_TAG: $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
-    - if: $CI_MERGE_REQUEST_ID
-      when: always
-  before_script:
-    # Use public nameservers to mitigate the EKS cluster to be reolved locally.
-    # A known issues due to the AWS setup we use.
-    - printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 8.8.4.4\n" > /etc/resolv.conf
-    # Get merge request description text
+  script:
+    - apk add --no-cache curl jq
     - >
       description=$(
         curl $CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests/$CI_MERGE_REQUEST_IID | jq -r .description
@@ -194,50 +174,21 @@ testing-farm:
       fi
     # Parse pytest options from description
     - >
+      PYTEST_ENV=();
       if grep '!pytest-options' <<< $description; then
-        export PYTEST_OPTIONS=$(grep '!pytest-options' <<< $description | sed 's/.*!pytest-options:\?//');
-        echo "Forcing pytest options '$PYTEST_OPTIONS'"
+        PYTEST_OPTIONS=$(grep '!pytest-options' <<< $description | sed 's/.*!pytest-options:\?//' | xargs);
+        echo "Forcing pytest options '$PYTEST_OPTIONS'";
+        PYTEST_ENV=(--environment "PYTEST_OPTIONS='$PYTEST_OPTIONS'");
       fi
-    - git clone -b $INFRA_BRANCH $INFRA_REPO $INFRA_PATH && cd $INFRA_PATH
-    - dnf -y install direnv libffi libffi-devel podman buildah
-    - echo -n "$INFRA_VAULT_PASSWORD" > .vault_pass
-    - podman login -u $QUAY_USERNAME -p $QUAY_PASSWORD quay.io
-    - poetry env use python3.12
-  artifacts:
-    paths:
-      - $INFRA_PATH/.pytest
-      - $INFRA_PATH/assets/style.css
-      - $INFRA_PATH/report.html
-    when: always
-
-  after_script:
-    - cd $INFRA_PATH
-    - direnv allow
-    - eval "$(direnv export bash)"
-    # NOTE: this leaks secrets, rather hide it
-    - make staging/destroy/ci &> /dev/null
-
-integration:
-  extends: [.integration]
-  script:
-    - direnv allow
-    - eval "$(direnv export bash)"
-    - export STAGING_CI_API_TAG=${STAGING_CI_API_TAG/release\/}
-    - export STAGING_CI_SUFFIX
-    - make staging/apply/ci
-    - make generate/staging/citool-config/ci
-    - make test/staging/pipeline/ci
-
-integration/container:
-  extends: [.integration]
-  variables:
-    PYTEST_PARALLEL_RUNS: 1
-  script:
-    - direnv allow
-    - eval "$(direnv export bash)"
-    - export STAGING_CI_SUFFIX
-    - make generate/staging/citool-config/container/ci
-    - make test/staging/pipeline/container/ci
+    - >
+      TESTING_FARM_API_TOKEN=$TESTING_FARM_API_TOKEN_PUBLIC testing-farm request \
+        --git-ref $INFRA_BRANCH \
+        --git-url $INFRA_REPO \
+        --plan /tests/testing-farm/pytest-gluetool-public \
+        --secret TESTING_FARM_API_TOKEN=$TESTING_FARM_API_TOKEN_PUBLIC_STAGING_ADMIN \
+        --environment "EXTRA_TESTING_FARM_ARGS='--worker-image quay.io/testing-farm/worker-public:$CI_PIPELINE_ID'" \
+        "${PYTEST_ENV[@]}" \
+        --skip-summary
 
 # Generate documentation from the sources
 #
